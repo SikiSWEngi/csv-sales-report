@@ -4,6 +4,7 @@ import argparse
 import csv
 import math
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -243,41 +244,64 @@ def write_report(output, sheets, results, issues):
         temporary.unlink(missing_ok=True)
 
 
+@dataclass(frozen=True)
+class ReportResult:
+    output: Path
+    detail_count: int
+    sales_total: float
+    needs_review: bool
+
+
+class ReportInputError(ValueError):
+    """レポート作成時の入力または出力指定が不正。"""
+
+
+def generate_report(paths, output):
+    """入力CSVを集計し、レポートと処理結果を返す。"""
+    if not paths:
+        raise ReportInputError("CSVファイルを1つ以上指定してください")
+    if output.suffix.lower() != ".xlsx":
+        raise ReportInputError("出力先の拡張子には .xlsx を指定してください")
+    input_paths = {path.resolve() for path in paths}
+    if output.resolve() in input_paths:
+        raise ReportInputError("入力と出力に同じファイルは指定できません")
+    data, results, issues = import_sales(paths)
+    sheets = {}
+    if data.empty:
+        output = output.with_name(f"{output.stem}_import_errors.xlsx")
+        if output.resolve() in input_paths:
+            raise ReportInputError("入力と確認用Excelに同じファイルは指定できません")
+    else:
+        sheets = summarize(data)
+    write_report(output, sheets, results, issues)
+    return ReportResult(
+        output=output,
+        detail_count=len(data),
+        sales_total=data["売上"].sum() if not data.empty else 0,
+        needs_review=not issues.empty,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("csv", nargs="*", type=Path, help="入力CSV（複数指定可。既定: sales.csv）")
     parser.add_argument("-o", "--output", type=Path, default=Path(OUTPUT), help="出力先のExcelファイル")
     args = parser.parse_args()
-    paths = args.csv or [Path(INPUT)]
-    if args.output.suffix.lower() != ".xlsx":
-        parser.error("出力先の拡張子には .xlsx を指定してください")
-    input_paths = {path.resolve() for path in paths}
-    if args.output.resolve() in input_paths:
-        parser.error("入力と出力に同じファイルは指定できません")
-
-    data, results, issues = import_sales(paths)
-    output = args.output
-    sheets = {}
-    if data.empty:
-        output = output.with_name(f"{output.stem}_import_errors.xlsx")
-        if output.resolve() in input_paths:
-            parser.error("入力と確認用Excelに同じファイルは指定できません")
-    else:
-        sheets = summarize(data)
     try:
-        write_report(output, sheets, results, issues)
+        report = generate_report(args.csv or [Path(INPUT)], args.output)
+    except ReportInputError as error:
+        parser.error(str(error))
     except OSError as error:
         print(f"Excelの保存に失敗しました: {error}", file=sys.stderr)
         return 1
 
-    if data.empty:
-        print(f"集計できる明細がありません。{output} の「要確認」を確認してください。",
+    if not report.detail_count:
+        print(f"集計できる明細がありません。{report.output} の「要確認」を確認してください。",
               file=sys.stderr)
         return 1
 
-    total = data["売上"].sum()
-    print(f"{args.output} を作成しました（集計 {len(data)} 明細 / 売上合計 {total:,} 円）")
-    if not issues.empty:
+    print(f"{report.output} を作成しました（集計 {report.detail_count} 明細 / 売上合計 {report.sales_total:,} 円）")
+    if report.needs_review:
         print("暫定集計です。「取込結果」「要確認」シートを確認してください。", file=sys.stderr)
     return 0
 
